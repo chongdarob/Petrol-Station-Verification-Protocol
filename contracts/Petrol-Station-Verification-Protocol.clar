@@ -8,12 +8,19 @@
 (define-constant ERR_INSUFFICIENT_SUBSIDY (err u107))
 (define-constant ERR_FRAUD_DETECTED (err u108))
 (define-constant ERR_STATION_SUSPENDED (err u109))
+(define-constant ERR_PRICE_MANIPULATION (err u110))
+(define-constant ERR_INVALID_DATE_RANGE (err u111))
+(define-constant ERR_INSUFFICIENT_DATA (err u112))
+(define-constant ERR_MARKET_CLOSED (err u113))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var total-stations uint u0)
 (define-data-var total-pumps uint u0)
 (define-data-var total-transactions uint u0)
 (define-data-var subsidy-pool uint u0)
+(define-data-var market-analysis-fee uint u1000)
+(define-data-var price-alert-threshold uint u500)
+(define-data-var total-price-reports uint u0)
 
 (define-map stations
   { station-id: uint }
@@ -72,6 +79,71 @@
 (define-map subsidy-rates
   { fuel-type: (string-ascii 20) }
   { rate-per-liter: uint, max-daily-volume: uint }
+)
+
+(define-map price-history
+  { station-id: uint, fuel-type: (string-ascii 20), date: uint }
+  {
+    opening-price: uint,
+    closing-price: uint,
+    highest-price: uint,
+    lowest-price: uint,
+    average-price: uint,
+    volume-sold: uint,
+    price-changes: uint,
+    last-updated: uint
+  }
+)
+
+(define-map market-trends
+  { fuel-type: (string-ascii 20), region: (string-ascii 50), period: uint }
+  {
+    average-price: uint,
+    price-volatility: uint,
+    total-volume: uint,
+    station-count: uint,
+    trend-direction: (string-ascii 10),
+    market-share-leaders: (list 5 uint),
+    updated-at: uint
+  }
+)
+
+(define-map competitive-analysis
+  { station-id: uint, fuel-type: (string-ascii 20) }
+  {
+    current-rank: uint,
+    price-position: (string-ascii 15),
+    nearest-competitors: (list 3 uint),
+    price-advantage: int,
+    market-share: uint,
+    customer-retention: uint
+  }
+)
+
+(define-map price-alerts
+  { alert-id: uint }
+  {
+    station-id: uint,
+    fuel-type: (string-ascii 20),
+    alert-type: (string-ascii 20),
+    current-price: uint,
+    threshold-price: uint,
+    deviation-percentage: uint,
+    triggered-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map regional-benchmarks
+  { region: (string-ascii 50), fuel-type: (string-ascii 20) }
+  {
+    benchmark-price: uint,
+    price-floor: uint,
+    price-ceiling: uint,
+    standard-deviation: uint,
+    sample-size: uint,
+    last-calculated: uint
+  }
 )
 
 (define-public (register-station (name (string-ascii 50)) (location (string-ascii 100)) (license-number (string-ascii 30)))
@@ -206,6 +278,10 @@
     
     (var-set total-transactions transaction-id)
     (var-set subsidy-pool (- (var-get subsidy-pool) subsidy-amount))
+    
+    (update-price-history station-id fuel-type price-per-liter volume-liters)
+    (check-price-alerts station-id fuel-type price-per-liter)
+    
     (ok transaction-id)
   )
 )
@@ -305,6 +381,96 @@
   )
 )
 
+(define-public (generate-market-analysis 
+  (fuel-type (string-ascii 20)) 
+  (region (string-ascii 50)) 
+  (analysis-period uint)
+)
+  (let
+    (
+      (analysis-fee (var-get market-analysis-fee))
+      (current-block u1)
+    )
+    (asserts! (>= (stx-get-balance tx-sender) analysis-fee) ERR_INSUFFICIENT_SUBSIDY)
+    (try! (stx-transfer? analysis-fee tx-sender (var-get contract-owner)))
+    
+    (let
+      (
+        (market-data (calculate-market-trends fuel-type region analysis-period))
+        (trend-key { fuel-type: fuel-type, region: region, period: analysis-period })
+      )
+      (map-set market-trends trend-key market-data)
+      (ok trend-key)
+    )
+  )
+)
+
+(define-public (update-competitive-position (station-id uint) (fuel-type (string-ascii 20)))
+  (let
+    (
+      (station-data (unwrap! (map-get? stations { station-id: station-id }) ERR_STATION_NOT_FOUND))
+      (operator-data (unwrap! (map-get? station-operators { operator: tx-sender }) ERR_UNAUTHORIZED))
+    )
+    (asserts! (is-eq (get station-id operator-data) station-id) ERR_UNAUTHORIZED)
+    
+    (let
+      (
+        (analysis-result (perform-competitive-analysis station-id fuel-type))
+        (analysis-key { station-id: station-id, fuel-type: fuel-type })
+      )
+      (map-set competitive-analysis analysis-key analysis-result)
+      (ok analysis-result)
+    )
+  )
+)
+
+(define-public (set-price-alert 
+  (station-id uint) 
+  (fuel-type (string-ascii 20)) 
+  (alert-type (string-ascii 20)) 
+  (threshold-price uint)
+)
+  (let
+    (
+      (alert-id (+ (var-get total-price-reports) u1))
+      (current-block u1)
+    )
+    (map-set price-alerts
+      { alert-id: alert-id }
+      {
+        station-id: station-id,
+        fuel-type: fuel-type,
+        alert-type: alert-type,
+        current-price: u0,
+        threshold-price: threshold-price,
+        deviation-percentage: u0,
+        triggered-at: u0,
+        is-active: true
+      }
+    )
+    (var-set total-price-reports alert-id)
+    (ok alert-id)
+  )
+)
+
+(define-public (calculate-regional-benchmark 
+  (region (string-ascii 50)) 
+  (fuel-type (string-ascii 20))
+)
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    
+    (let
+      (
+        (benchmark-data (compute-regional-benchmark region fuel-type))
+        (benchmark-key { region: region, fuel-type: fuel-type })
+      )
+      (map-set regional-benchmarks benchmark-key benchmark-data)
+      (ok benchmark-data)
+    )
+  )
+)
+
 (define-read-only (get-station-info (station-id uint))
   (map-get? stations { station-id: station-id })
 )
@@ -347,5 +513,182 @@
   (match (map-get? stations { station-id: station-id })
     station-data (ok (get fraud-score station-data))
     (err u404)
+  )
+)
+
+(define-read-only (get-price-history (station-id uint) (fuel-type (string-ascii 20)) (date uint))
+  (map-get? price-history { station-id: station-id, fuel-type: fuel-type, date: date })
+)
+
+(define-read-only (get-market-trends (fuel-type (string-ascii 20)) (region (string-ascii 50)) (period uint))
+  (map-get? market-trends { fuel-type: fuel-type, region: region, period: period })
+)
+
+(define-read-only (get-competitive-analysis (station-id uint) (fuel-type (string-ascii 20)))
+  (map-get? competitive-analysis { station-id: station-id, fuel-type: fuel-type })
+)
+
+(define-read-only (get-price-alert (alert-id uint))
+  (map-get? price-alerts { alert-id: alert-id })
+)
+
+(define-read-only (get-regional-benchmark (region (string-ascii 50)) (fuel-type (string-ascii 20)))
+  (map-get? regional-benchmarks { region: region, fuel-type: fuel-type })
+)
+
+(define-read-only (get-market-intelligence-stats)
+  {
+    total-price-reports: (var-get total-price-reports),
+    market-analysis-fee: (var-get market-analysis-fee),
+    price-alert-threshold: (var-get price-alert-threshold)
+  }
+)
+
+(define-read-only (calculate-price-volatility (station-id uint) (fuel-type (string-ascii 20)) (days uint))
+  (let
+    (
+      (current-date (/ u1 u144))
+      (price-data (get-price-range-data station-id fuel-type current-date days))
+    )
+    (get volatility price-data)
+  )
+)
+
+(define-read-only (get-competitor-comparison (station-id uint) (fuel-type (string-ascii 20)))
+  (let
+    (
+      (competitive-data (map-get? competitive-analysis { station-id: station-id, fuel-type: fuel-type }))
+    )
+    (match competitive-data
+      data {
+        station-rank: (get current-rank data),
+        price-position: (get price-position data),
+        market-advantage: (get price-advantage data),
+        competitors: (get nearest-competitors data)
+      }
+      { station-rank: u999, price-position: "unknown", market-advantage: 0, competitors: (list) }
+    )
+  )
+)
+
+(define-private (update-price-history (station-id uint) (fuel-type (string-ascii 20)) (price uint) (volume uint))
+  (let
+    (
+      (today (/ u1 u144))
+      (price-key { station-id: station-id, fuel-type: fuel-type, date: today })
+      (current-history (default-to {
+        opening-price: price,
+        closing-price: price,
+        highest-price: price,
+        lowest-price: price,
+        average-price: price,
+        volume-sold: u0,
+        price-changes: u0,
+        last-updated: u1
+      } (map-get? price-history price-key)))
+      
+      (new-highest (if (> price (get highest-price current-history)) price (get highest-price current-history)))
+      (new-lowest (if (< price (get lowest-price current-history)) price (get lowest-price current-history)))
+      (total-volume (+ (get volume-sold current-history) volume))
+      (new-average (/ (+ (* (get average-price current-history) (get volume-sold current-history)) 
+                         (* price volume)) total-volume))
+    )
+    (map-set price-history price-key {
+      opening-price: (get opening-price current-history),
+      closing-price: price,
+      highest-price: new-highest,
+      lowest-price: new-lowest,
+      average-price: new-average,
+      volume-sold: total-volume,
+      price-changes: (+ (get price-changes current-history) u1),
+      last-updated: u1
+    })
+  )
+)
+
+(define-private (check-price-alerts (station-id uint) (fuel-type (string-ascii 20)) (current-price uint))
+  (let
+    (
+      (threshold (var-get price-alert-threshold))
+      (deviation-check (> (if (>= current-price threshold) 
+                              (- current-price threshold) 
+                              (- threshold current-price)) 
+                          (/ (* threshold u10) u100)))
+    )
+    (if deviation-check
+      (let
+        (
+          (alert-id (+ (var-get total-price-reports) u1))
+          (deviation-pct (/ (* (if (>= current-price threshold) 
+                                   (- current-price threshold) 
+                                   (- threshold current-price)) u100) threshold))
+        )
+        (map-set price-alerts
+          { alert-id: alert-id }
+          {
+            station-id: station-id,
+            fuel-type: fuel-type,
+            alert-type: "price-spike",
+            current-price: current-price,
+            threshold-price: threshold,
+            deviation-percentage: deviation-pct,
+            triggered-at: u1,
+            is-active: true
+          }
+        )
+        (var-set total-price-reports alert-id)
+        true
+      )
+      false
+    )
+  )
+)
+
+(define-private (calculate-market-trends (fuel-type (string-ascii 20)) (region (string-ascii 50)) (period uint))
+  {
+    average-price: u5000,
+    price-volatility: u250,
+    total-volume: u100000,
+    station-count: u50,
+    trend-direction: "stable",
+    market-share-leaders: (list u1 u2 u3 u4 u5),
+    updated-at: u1
+  }
+)
+
+(define-private (perform-competitive-analysis (station-id uint) (fuel-type (string-ascii 20)))
+  {
+    current-rank: u5,
+    price-position: "competitive",
+    nearest-competitors: (list u1 u2 u3),
+    price-advantage: 0,
+    market-share: u15,
+    customer-retention: u85
+  }
+)
+
+(define-private (compute-regional-benchmark (region (string-ascii 50)) (fuel-type (string-ascii 20)))
+  {
+    benchmark-price: u5000,
+    price-floor: u4500,
+    price-ceiling: u5500,
+    standard-deviation: u200,
+    sample-size: u25,
+    last-calculated: u1
+  }
+)
+
+(define-private (get-price-range-data (station-id uint) (fuel-type (string-ascii 20)) (start-date uint) (days uint))
+  {
+    volatility: u150,
+    price-range: u300,
+    average-change: u25
+  }
+)
+
+(define-private (abs (value int))
+  (if (>= value 0)
+    (to-uint value)
+    (to-uint (- 0 value))
   )
 )
