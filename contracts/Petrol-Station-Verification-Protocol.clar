@@ -12,6 +12,13 @@
 (define-constant ERR_INVALID_DATE_RANGE (err u111))
 (define-constant ERR_INSUFFICIENT_DATA (err u112))
 (define-constant ERR_MARKET_CLOSED (err u113))
+(define-constant ERR_NOT_LOYALTY_MEMBER (err u114))
+(define-constant ERR_INSUFFICIENT_POINTS (err u115))
+(define-constant ERR_REWARD_NOT_FOUND (err u116))
+(define-constant ERR_REWARD_UNAVAILABLE (err u117))
+(define-constant ERR_ALREADY_MEMBER (err u118))
+(define-constant ERR_NETWORK_NOT_FOUND (err u119))
+(define-constant ERR_NOT_NETWORK_MEMBER (err u120))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var total-stations uint u0)
@@ -21,6 +28,10 @@
 (define-data-var market-analysis-fee uint u1000)
 (define-data-var price-alert-threshold uint u500)
 (define-data-var total-price-reports uint u0)
+(define-data-var total-loyalty-members uint u0)
+(define-data-var total-rewards-redeemed uint u0)
+(define-data-var loyalty-network-counter uint u0)
+(define-data-var base-points-per-liter uint u10)
 
 (define-map stations
   { station-id: uint }
@@ -144,6 +155,65 @@
     sample-size: uint,
     last-calculated: uint
   }
+)
+
+(define-map loyalty-accounts
+  { customer: principal }
+  {
+    total-points: uint,
+    lifetime-points: uint,
+    current-tier: (string-ascii 15),
+    tier-since: uint,
+    total-visits: uint,
+    total-spent: uint,
+    last-transaction: uint,
+    joined-at: uint
+  }
+)
+
+(define-map loyalty-rewards
+  { reward-id: uint }
+  {
+    station-id: uint,
+    name: (string-ascii 50),
+    description: (string-ascii 100),
+    points-required: uint,
+    discount-percentage: uint,
+    max-redemptions: uint,
+    current-redemptions: uint,
+    is-active: bool,
+    created-at: uint
+  }
+)
+
+(define-map reward-redemptions
+  { redemption-id: uint }
+  {
+    customer: principal,
+    reward-id: uint,
+    station-id: uint,
+    points-spent: uint,
+    discount-applied: uint,
+    redeemed-at: uint
+  }
+)
+
+(define-map loyalty-networks
+  { network-id: uint }
+  {
+    name: (string-ascii 50),
+    creator: principal,
+    member-stations: (list 20 uint),
+    total-members: uint,
+    points-multiplier: uint,
+    created-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map station-network-membership
+  { station-id: uint }
+  { network-id: uint, joined-at: uint }
 )
 
 (define-public (register-station (name (string-ascii 50)) (location (string-ascii 100)) (license-number (string-ascii 30)))
@@ -281,6 +351,7 @@
     
     (update-price-history station-id fuel-type price-per-liter volume-liters)
     (check-price-alerts station-id fuel-type price-per-liter)
+    (process-loyalty-points customer volume-liters total-amount station-id)
     
     (ok transaction-id)
   )
@@ -544,6 +615,201 @@
   }
 )
 
+(define-public (join-loyalty-program)
+  (let
+    (
+      (existing-account (map-get? loyalty-accounts { customer: tx-sender }))
+    )
+    (asserts! (is-none existing-account) ERR_ALREADY_MEMBER)
+    (map-set loyalty-accounts
+      { customer: tx-sender }
+      {
+        total-points: u0,
+        lifetime-points: u0,
+        current-tier: "bronze",
+        tier-since: u1,
+        total-visits: u0,
+        total-spent: u0,
+        last-transaction: u0,
+        joined-at: u1
+      }
+    )
+    (var-set total-loyalty-members (+ (var-get total-loyalty-members) u1))
+    (ok true)
+  )
+)
+
+(define-public (create-loyalty-reward 
+  (station-id uint)
+  (name (string-ascii 50))
+  (description (string-ascii 100))
+  (points-required uint)
+  (discount-percentage uint)
+  (max-redemptions uint)
+)
+  (let
+    (
+      (station-data (unwrap! (map-get? stations { station-id: station-id }) ERR_STATION_NOT_FOUND))
+      (operator-data (unwrap! (map-get? station-operators { operator: tx-sender }) ERR_UNAUTHORIZED))
+      (reward-id (+ (var-get total-rewards-redeemed) u1))
+    )
+    (asserts! (is-eq (get station-id operator-data) station-id) ERR_UNAUTHORIZED)
+    (map-set loyalty-rewards
+      { reward-id: reward-id }
+      {
+        station-id: station-id,
+        name: name,
+        description: description,
+        points-required: points-required,
+        discount-percentage: discount-percentage,
+        max-redemptions: max-redemptions,
+        current-redemptions: u0,
+        is-active: true,
+        created-at: u1
+      }
+    )
+    (ok reward-id)
+  )
+)
+
+(define-public (redeem-loyalty-reward (reward-id uint))
+  (let
+    (
+      (customer-account (unwrap! (map-get? loyalty-accounts { customer: tx-sender }) ERR_NOT_LOYALTY_MEMBER))
+      (reward-data (unwrap! (map-get? loyalty-rewards { reward-id: reward-id }) ERR_REWARD_NOT_FOUND))
+      (redemption-id (+ (var-get total-rewards-redeemed) u1))
+    )
+    (asserts! (get is-active reward-data) ERR_REWARD_UNAVAILABLE)
+    (asserts! (>= (get total-points customer-account) (get points-required reward-data)) ERR_INSUFFICIENT_POINTS)
+    (asserts! (< (get current-redemptions reward-data) (get max-redemptions reward-data)) ERR_REWARD_UNAVAILABLE)
+    
+    (let
+      (
+        (new-points (- (get total-points customer-account) (get points-required reward-data)))
+        (new-redemptions (+ (get current-redemptions reward-data) u1))
+      )
+      (map-set loyalty-accounts
+        { customer: tx-sender }
+        (merge customer-account { total-points: new-points })
+      )
+      (map-set loyalty-rewards
+        { reward-id: reward-id }
+        (merge reward-data { current-redemptions: new-redemptions })
+      )
+      (map-set reward-redemptions
+        { redemption-id: redemption-id }
+        {
+          customer: tx-sender,
+          reward-id: reward-id,
+          station-id: (get station-id reward-data),
+          points-spent: (get points-required reward-data),
+          discount-applied: (get discount-percentage reward-data),
+          redeemed-at: u1
+        }
+      )
+      (var-set total-rewards-redeemed redemption-id)
+      (ok redemption-id)
+    )
+  )
+)
+
+(define-public (create-loyalty-network (name (string-ascii 50)) (points-multiplier uint))
+  (let
+    (
+      (network-id (+ (var-get loyalty-network-counter) u1))
+    )
+    (map-set loyalty-networks
+      { network-id: network-id }
+      {
+        name: name,
+        creator: tx-sender,
+        member-stations: (list),
+        total-members: u0,
+        points-multiplier: points-multiplier,
+        created-at: u1,
+        is-active: true
+      }
+    )
+    (var-set loyalty-network-counter network-id)
+    (ok network-id)
+  )
+)
+
+(define-public (join-loyalty-network (station-id uint) (network-id uint))
+  (let
+    (
+      (station-data (unwrap! (map-get? stations { station-id: station-id }) ERR_STATION_NOT_FOUND))
+      (network-data (unwrap! (map-get? loyalty-networks { network-id: network-id }) ERR_NETWORK_NOT_FOUND))
+      (operator-data (unwrap! (map-get? station-operators { operator: tx-sender }) ERR_UNAUTHORIZED))
+    )
+    (asserts! (is-eq (get station-id operator-data) station-id) ERR_UNAUTHORIZED)
+    (asserts! (get is-active network-data) ERR_NETWORK_NOT_FOUND)
+    
+    (let
+      (
+        (updated-members (unwrap-panic (as-max-len? (append (get member-stations network-data) station-id) u20)))
+      )
+      (map-set loyalty-networks
+        { network-id: network-id }
+        (merge network-data {
+          member-stations: updated-members,
+          total-members: (+ (get total-members network-data) u1)
+        })
+      )
+      (map-set station-network-membership
+        { station-id: station-id }
+        { network-id: network-id, joined-at: u1 }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-loyalty-account (customer principal))
+  (map-get? loyalty-accounts { customer: customer })
+)
+
+(define-read-only (get-loyalty-reward (reward-id uint))
+  (map-get? loyalty-rewards { reward-id: reward-id })
+)
+
+(define-read-only (get-redemption-history (redemption-id uint))
+  (map-get? reward-redemptions { redemption-id: redemption-id })
+)
+
+(define-read-only (get-loyalty-network (network-id uint))
+  (map-get? loyalty-networks { network-id: network-id })
+)
+
+(define-read-only (get-customer-tier (customer principal))
+  (match (map-get? loyalty-accounts { customer: customer })
+    account (ok (get current-tier account))
+    ERR_NOT_LOYALTY_MEMBER
+  )
+)
+
+(define-read-only (get-loyalty-stats)
+  {
+    total-members: (var-get total-loyalty-members),
+    total-rewards-redeemed: (var-get total-rewards-redeemed),
+    total-networks: (var-get loyalty-network-counter),
+    base-points-rate: (var-get base-points-per-liter)
+  }
+)
+
+(define-read-only (calculate-tier-threshold (tier (string-ascii 15)))
+  (if (is-eq tier "bronze")
+    u0
+    (if (is-eq tier "silver")
+      u1000
+      (if (is-eq tier "gold")
+        u5000
+        u10000
+      )
+    )
+  )
+)
+
 (define-read-only (calculate-price-volatility (station-id uint) (fuel-type (string-ascii 20)) (days uint))
   (let
     (
@@ -684,6 +950,58 @@
     price-range: u300,
     average-change: u25
   }
+)
+
+(define-private (process-loyalty-points (customer principal) (volume uint) (amount uint) (station-id uint))
+  (match (map-get? loyalty-accounts { customer: customer })
+    account
+    (let
+      (
+        (base-points (* volume (var-get base-points-per-liter)))
+        (network-membership (map-get? station-network-membership { station-id: station-id }))
+        (multiplier (match network-membership
+          membership
+          (match (map-get? loyalty-networks { network-id: (get network-id membership) })
+            network (get points-multiplier network)
+            u100
+          )
+          u100
+        ))
+        (bonus-points (/ (* base-points multiplier) u100))
+        (new-total-points (+ (get total-points account) bonus-points))
+        (new-lifetime-points (+ (get lifetime-points account) bonus-points))
+        (new-tier (calculate-customer-tier new-lifetime-points))
+      )
+      (map-set loyalty-accounts
+        { customer: customer }
+        {
+          total-points: new-total-points,
+          lifetime-points: new-lifetime-points,
+          current-tier: new-tier,
+          tier-since: (if (is-eq new-tier (get current-tier account)) (get tier-since account) u1),
+          total-visits: (+ (get total-visits account) u1),
+          total-spent: (+ (get total-spent account) amount),
+          last-transaction: u1,
+          joined-at: (get joined-at account)
+        }
+      )
+      true
+    )
+    false
+  )
+)
+
+(define-private (calculate-customer-tier (lifetime-points uint))
+  (if (>= lifetime-points u10000)
+    "platinum"
+    (if (>= lifetime-points u5000)
+      "gold"
+      (if (>= lifetime-points u1000)
+        "silver"
+        "bronze"
+      )
+    )
+  )
 )
 
 (define-private (abs (value int))
